@@ -1,0 +1,383 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Educational AWS security alerting and automated remediation lab
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email recipient; confirm the SNS subscription.
+  LabVpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Existing sandbox VPC.
+  LabName:
+    Type: String
+    Default: cloud-security-ir
+    AllowedPattern: '^[a-zA-Z0-9-]+$'
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${LabName}-alerts'
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+      TopicArn: !Ref AlertTopic
+
+  LabBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Purpose
+          Value: IncidentResponseLab
+
+  LabSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: INTENTIONALLY INSECURE LAB TARGET - never use in production
+      VpcId: !Ref LabVpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: Lab-only broad SSH rule for remediation demonstration
+      Tags:
+        - Key: Name
+          Value: !Sub '${LabName}-open-ssh-lab-only'
+        - Key: LabOnly
+          Value: 'true'
+
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Sub '${LabName}-trail'
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      EventSelectors:
+        - ReadWriteType: WriteOnly
+          IncludeManagementEvents: true
+
+  LambdaBasicRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  AlertRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: PublishToAlertTopic
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertTopic
+
+  S3Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: LabBucketRemediation
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketPolicy
+                  - s3:PutBucketPolicy
+                  - s3:DeleteBucketPolicy
+                  - s3:PutBucketPublicAccessBlock
+                Resource: !GetAtt LabBucket.Arn
+
+  SGRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RevokeBroadIngress
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:RevokeSecurityGroupIngress
+                Resource: '*'
+
+  AlertFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${LabName}-alert'
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt AlertRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref AlertTopic
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          sns = boto3.client("sns")
+          def handler(event, context):
+              d = event.get("detail", {})
+              u = d.get("userIdentity", {})
+              msg = {"alert":"Suspicious AWS API activity",
+                     "event_name":d.get("eventName"),
+                     "event_source":d.get("eventSource"),
+                     "account":event.get("account"), "region":event.get("region"),
+                     "time":event.get("time"), "principal":u.get("arn"),
+                     "source_ip":d.get("sourceIPAddress"),
+                     "event_id":d.get("eventID"),
+                     "request_parameters":d.get("requestParameters")}
+              sns.publish(TopicArn=os.environ["TOPIC_ARN"],
+                          Subject="AWS Security Incident Alert",
+                          Message=json.dumps(msg, default=str, indent=2))
+              return {"status":"alert_published"}
+
+  S3RemediationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${LabName}-remediate-s3'
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt S3Role.Arn
+      Timeout: 60
+      Environment:
+        Variables:
+          LAB_BUCKET: !Ref LabBucket
+      Code:
+        ZipFile: |
+          import json, os, boto3
+          from botocore.exceptions import ClientError
+          s3 = boto3.client("s3")
+          def public_allow(st):
+              p = st.get("Principal")
+              return st.get("Effect") == "Allow" and (p == "*" or
+                  (isinstance(p, dict) and any(v == "*" or
+                  (isinstance(v, list) and "*" in v) for v in p.values())))
+          def handler(event, context):
+              b = event.get("detail", {}).get("requestParameters", {}).get("bucketName")
+              if not b or b != os.environ["LAB_BUCKET"]:
+                  return {"status":"skipped","reason":"not designated lab bucket"}
+              s3.put_public_access_block(Bucket=b, PublicAccessBlockConfiguration={
+                  "BlockPublicAcls":True,"IgnorePublicAcls":True,
+                  "BlockPublicPolicy":True,"RestrictPublicBuckets":True})
+              removed = 0
+              try:
+                  policy = json.loads(s3.get_bucket_policy(Bucket=b)["Policy"])
+                  statements = policy.get("Statement", [])
+                  if isinstance(statements, dict): statements = [statements]
+                  kept = [x for x in statements if not public_allow(x)]
+                  removed = len(statements) - len(kept)
+                  if removed:
+                      if kept:
+                          policy["Statement"] = kept
+                          s3.put_bucket_policy(Bucket=b, Policy=json.dumps(policy))
+                      else:
+                          s3.delete_bucket_policy(Bucket=b)
+              except ClientError as e:
+                  if e.response.get("Error", {}).get("Code") not in ("NoSuchBucketPolicy", "NoSuchBucketPolicyError"):
+                      raise
+              return {"status":"remediated","bucket":b,"public_statements_removed":removed}
+
+  SGRemediationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${LabName}-remediate-sg'
+      Runtime: python3.11
+      Handler: index.handler
+      Role: !GetAtt SGRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import boto3
+          ec2 = boto3.client("ec2")
+          def handler(event, context):
+              p = event.get("detail", {}).get("requestParameters", {})
+              gid = p.get("groupId")
+              items = p.get("ipPermissions", {}).get("items", [])
+              if not gid: return {"status":"skipped","reason":"missing groupId"}
+              bad = []
+              for x in items:
+                  v4 = x.get("ipRanges", {}).get("items", [])
+                  v6 = x.get("ipv6Ranges", {}).get("items", [])
+                  if any(y.get("cidrIp") == "0.0.0.0/0" for y in v4) or any(y.get("cidrIpv6") == "::/0" for y in v6):
+                      bad.append(x)
+              if bad: ec2.revoke_security_group_ingress(GroupId=gid, IpPermissions=bad)
+              return {"status":"checked","group_id":gid,"revoked_permission_count":len(bad)}
+
+  AlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source: [aws.s3, aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com, ec2.amazonaws.com]
+          eventName:
+            - PutBucketPolicy
+            - PutBucketPublicAccessBlock
+            - DeletePublicAccessBlock
+            - AuthorizeSecurityGroupIngress
+            - ModifySecurityGroupRules
+      State: ENABLED
+      Targets:
+        - Id: AlertTarget
+          Arn: !GetAtt AlertFunction.Arn
+
+  S3Rule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com]
+          eventName: [PutBucketPolicy, DeletePublicAccessBlock]
+      State: ENABLED
+      Targets:
+        - Id: S3Target
+          Arn: !GetAtt S3RemediationFunction.Arn
+
+  SGRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName: [AuthorizeSecurityGroupIngress, ModifySecurityGroupRules]
+      State: ENABLED
+      Targets:
+        - Id: SGTarget
+          Arn: !GetAtt SGRemediationFunction.Arn
+
+  AlertPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt AlertRule.Arn
+  S3Permission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref S3RemediationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3Rule.Arn
+  SGPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SGRemediationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SGRule.Arn
+
+Outputs:
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  LabBucketName:
+    Value: !Ref LabBucket
+  LabSecurityGroupId:
+    Value: !Ref LabSecurityGroup
+  AlertFunctionName:
+    Value: !Ref AlertFunction
+  S3RemediationFunctionName:
+    Value: !Ref S3RemediationFunction
+  SGRemediationFunctionName:
+    Value: !Ref SGRemediationFunction
